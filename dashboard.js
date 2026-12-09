@@ -1,0 +1,322 @@
+'use strict';
+
+const endpoint = document.querySelector('meta[name="analytics-endpoint"]')?.content;
+const $ = selector => document.querySelector(selector);
+const gate = $('#gate');
+const app = $('#dashboard');
+const content = $('#content');
+const filters = $('#filters');
+const num = new Intl.NumberFormat('zh-CN');
+const time = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'short' });
+const date = new Intl.DateTimeFormat('sv-SE', { timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit' });
+const palette = ['#326fbd', '#7953b0', '#128271'];
+const format = value => value == null ? '—' : num.format(value);
+const when = value => value ? time.format(new Date(value)) : '—';
+const safe = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
+const money = value => !value.ai || value.ai === value.unknownCosts ? '—' : '¥' + value.costLow.toFixed(4) +
+  (value.costLow === value.costHigh ? '' : '–' + value.costHigh.toFixed(4)) + (value.unknownCosts ? '（部分）' : '');
+
+const labels = {
+  listRides:'查看车辆', getRide:'查看车辆详情', joinRide:'报名上车', leaveRide:'退出车辆', createRide:'发车',
+  createReservation:'预约发车', startToday:'转为今日车', listPolls:'查看投票', getPoll:'查看投票详情', votePoll:'提交投票',
+  createPoll:'发起投票', listToolRooms:'查看活动', joinToolRoom:'参加活动', getSession:'检查登录',
+  getToolNotices:'检查活动通知', chat:'发车助手', asr:'语音识别', quality:'对话质检'
+};
+
+let token = '';
+let tab = 'overview';
+let playerId = '';
+let data = null;
+let loading = false;
+let revision = 0;
+let search = '';
+let sort = 'activeDays';
+let thread = null;
+let quality = null;
+
+async function request(action, payload) {
+  if (!endpoint?.startsWith('https://')) throw new Error('看板 HTTPS 接口尚未连接。');
+  const result = await fetch(endpoint, {
+    method:'POST', cache:'no-store', credentials:'omit',
+    headers:{ 'Content-Type':'application/json', ...(token ? { Authorization:'Bearer ' + token } : {}) },
+    body:JSON.stringify({ action, ...payload }), signal:AbortSignal.timeout(25000)
+  });
+  const response = await result.json().catch(() => null);
+  if (result.status === 401 && action !== 'login') logout('登录已过期，请重新登录。');
+  if (!result.ok || !response) throw new Error(response?.error || '看板请求失败，请重试。');
+  return response;
+}
+
+function logout(message = '') {
+  revision++;
+  token = '';
+  data = quality = thread = null;
+  loading = false;
+  playerId = search = '';
+  app.hidden = true;
+  gate.hidden = false;
+  content.replaceChildren();
+  $('#gate-status').textContent = message;
+}
+
+function showMessage(message) {
+  $('#coverage').textContent = message;
+}
+
+function setDays(days) {
+  const now = Date.now();
+  filters.elements.to.value = date.format(now);
+  filters.elements.from.value = date.format(now - (days - 1) * 86400000);
+}
+
+async function refresh(force = false) {
+  if (!token || (loading && !force)) return;
+  const ticket = ++revision;
+  loading = true;
+  try {
+    const payload = { from:filters.elements.from.value, to:filters.elements.to.value, playerId };
+    const response = await request('dashboard', payload);
+    if (ticket !== revision) return;
+    data = response;
+    $('#updated').textContent = '更新于 ' + when(data.updatedAt);
+    showMessage(data.activitySince ? '打开、点击和业务接口记录始于 ' + when(data.activitySince) + ' · 北京时间'
+      : '打开、点击和业务接口尚无采集记录 · 北京时间');
+    if (tab === 'quality') loadQuality();
+    render();
+  } catch (error) {
+    if (ticket === revision) showMessage(error.message);
+  } finally {
+    if (ticket === revision) loading = false;
+  }
+}
+
+function cards(entries) {
+  return '<div class="cards">' + entries.map(([label, value, note]) =>
+    `<article class="card metric"><h2>${safe(label)}</h2><strong>${safe(value)}</strong>${note ? `<small>${safe(note)}</small>` : ''}</article>`).join('') + '</div>';
+}
+
+function chart(title, rows, series, type = 'line') {
+  const w = 550, h = 212, left = 47, top = 15, bottom = 174, right = w - 14;
+  const values = rows.flatMap(row => series.map(([, , value]) => value(row))).filter(Number.isFinite);
+  if (!values.length) return `<section class="card"><h2>${safe(title)}</h2><p class="note">暂无记录</p></section>`;
+  const max = Math.max(...values, .000001);
+  const leftStep = (right - left) / Math.max(1, rows.length);
+  const x = i => left + (i + .5) * leftStep;
+  const y = n => bottom - (n / max) * (bottom - top);
+  const grid = Array.from({length:5}, (_, i) => {
+    const unit = max * i / 4;
+    const value = max < 1 ? unit.toPrecision(2) : num.format(Math.round(unit * 10) / 10);
+    return `<path d="M${left},${y(unit)}H${right}" stroke="#e3e8f4"/><text x="${left-7}" y="${y(unit)+4}" text-anchor="end">${safe(value)}</text>`;
+  }).join('');
+  const axis = rows.map((row, i) => (i % Math.ceil(rows.length / 6) === 0 || i === rows.length - 1)
+    ? `<text x="${x(i)}" y="199" text-anchor="middle">${safe(row.date.slice(5))}</text>` : '').join('');
+  const marks = series.map(([, color, value], seriesIndex) => {
+    const points = rows.map((row, i) => Number.isFinite(value(row)) ? [x(i), y(value(row)), row.date, value(row)] : null);
+    const path = points.reduce((state, point) => point
+      ? { prev:true, d:state.d + (state.prev ? 'L' : 'M') + point[0] + ',' + point[1] }
+      : { prev:false, d:state.d }, { prev:false, d:'' }).d;
+    return (type === 'line' ? `<path d="${path}" stroke="${color}" stroke-width="2.4" fill="none"/>` : '') + points.filter(Boolean).map(([cx, cy, day, n]) => {
+      const tip = `<title>${safe(day)} · ${safe(series[seriesIndex][0])} ${safe(num.format(n))}</title>`;
+      const barWidth = Math.min(23, leftStep / (series.length + .6));
+      return type === 'bar'
+        ? `<rect x="${cx + (seriesIndex - series.length / 2) * barWidth}" y="${cy}" width="${barWidth - 1}" height="${bottom-cy}" rx="2" fill="${color}">${tip}</rect>`
+        : `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${color}">${tip}</circle>`;
+    }).join('');
+  }).join('');
+  const legend = series.map(([name,color]) => `<span><i style="background:${color}"></i>${safe(name)}</span>`).join('');
+  return `<section class="card"><h2>${safe(title)}</h2><div class="legend">${legend}</div><svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${safe(title)}">${grid}${marks}${axis}</svg></section>`;
+}
+
+function bars(title, entries) {
+  const rows = entries.sort((a,b)=>b[1]-a[1]).slice(0,15);
+  return `<section class="card"><h2>${safe(title)}</h2><div class="bars">${rows.length ? rows.map(([name,n]) =>
+    `<div><div class="bar-top"><span>${safe(labels[name] || name)}</span><strong>${format(n)}</strong></div><div class="track"><div class="fill" style="width:${n / (rows[0][1] || 1) * 100}%"></div></div></div>`).join('') : '<p class="note">暂无记录</p>'}</div></section>`;
+}
+
+function table(headers, rows) {
+  return `<div class="table-wrap"><table><thead><tr>${headers.map(s=>`<th scope="col">${safe(s)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+
+function series(label, key, index = 0) {
+  return [label,palette[index],row => row[key]];
+}
+
+function overview() {
+  const { totals:t, trend, visitors:v } = data;
+  return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers)],['打开次数',activity(t.opens), '返回前台 ' + activity(t.returns)],
+    ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',activity(t.clicks)],
+    ['成功发车',format(t.published)],['上车次数',format(t.joins),'替补 ' + format(t.substitutes)],['AI 调用',format(t.ai)]]) +
+    '<div class="charts">' + chart('访问与活跃趋势', trend, [series('打开', 'opens'),series('活跃玩家', 'activePlayers',1)]) +
+    chart('每天发车与上车', trend,[series('发车','published'),series('上车','joins',2)],'bar') + '</div>' +
+    bars('常用页面与功能',Object.entries(t.features));
+}
+
+function activity(value) {
+  return data.activitySince && date.format(new Date(data.activitySince)) <= data.to ? format(value) : '—';
+}
+
+function ai() {
+  const { totals:t, trend, unidentifiedAI:u } = data;
+  return cards([['玩家提问',format(t.questions)],['对话任务',format(t.tasks)],['模型调用',format(t.ai),'失败 ' + format(t.aiFailed)],
+    ['输入 Token',t.ai ? format(t.input) : '—','缺少 Token 明细 ' + format(t.unknownTokens) + ' 次'],
+    ['输出 Token',t.ai ? format(t.output) : '—'],['费用估算',money(t),'未取得费率或用量 ' + format(t.unknownCosts) + ' 次'],
+    ['未归属调用',format(u.ai),money(u)]]) + '<div class="charts">' +
+    chart('每日 Token',trend,[series('输入','input'), series('输出','output',1)]) +
+    chart('每日费用估算（元）',trend,[['下限',palette[0],row=>money(row)==='—'?null:row.costLow],
+      ['上限',palette[1],row=>money(row)==='—'?null:row.costHigh]]) + '</div>' +
+    bars('按用途看调用',Object.entries(t.aiPurposes)) +
+    bars('玩家 AI 调用排行',data.players.filter(row=>row.ai).map(row=>[row.nickname,row.ai]));
+}
+
+function service() {
+  const { totals:t, trend } = data;
+  return cards([['业务请求',activity(t.business)],['成功',activity(t.business-t.businessFailed)],
+    ['失败',activity(t.businessFailed)],['非即时点击触发',activity(t.automatic)]]) +
+    chart('每日业务请求',trend,[series('请求','business'),series('失败','businessFailed',1)],'bar') +
+    bars('接口调用排行',Object.entries(t.businessActions));
+}
+
+function playerTable() {
+  const keys = { activeDays:'活跃天数', opens:'打开次数', clicks:'点击次数', business:'业务调用', ai:'AI 调用', questions:'提问', published:'发车' };
+  const matches = data.players.filter(row => row.nickname.toLowerCase().includes(search.toLowerCase()))
+    .sort((a,b) => b[sort]-a[sort] || a.nickname.localeCompare(b.nickname,'zh'));
+  return `<section class="card"><h2>已注册玩家</h2><div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
+    <label>排序 <select id="player-sort">${Object.entries(keys).map(([key,label])=>`<option value="${key}" ${sort===key?'selected':''}>${label}</option>`).join('')}</select></label><span class="note">${format(matches.length)} 位</span></div>
+    ${table(['玩家','注册时间','活跃天数','打开','点击','业务 API','AI API','Token','费用估算','提问','发车'],matches.map(row=>
+      `<tr><td><button data-player="${safe(row.id)}">${safe(row.nickname)}</button></td><td>${when(row.registeredAt)}</td><td>${format(row.activeDays)}</td>
+      <td>${activity(row.opens)}</td><td>${activity(row.clicks)}</td><td>${activity(row.business)}</td><td>${format(row.ai)}</td>
+      <td>${row.ai ? format(row.input+row.output) : '—'}</td><td>${safe(money(row))}</td><td>${format(row.questions)}</td><td>${format(row.published)}</td></tr>`))}
+    </section>`;
+}
+
+function playerDetail() {
+  const p = data.detail;
+  if (!p) return '<section class="card"><button data-back>返回玩家列表</button></section>';
+  const opened = p.opensTimeline.slice(0,100);
+  return `<div class="list-tools"><button data-back>返回玩家列表</button><h2>${safe(p.nickname)}</h2><span class="note">注册 ${when(p.registeredAt)} · 最近打开 ${when(p.lastOpen)}</span></div>` +
+    cards([['活跃天数',format(p.activeDays)],['打开次数',activity(p.opens),'返回前台 ' + activity(p.returns)],['功能点击',activity(p.clicks)],
+      ['页面访问',activity(p.pages)],['业务请求',activity(p.business),'失败 ' + activity(p.businessFailed)],
+      ['AI 调用',format(p.ai),'输入 ' + format(p.input) + ' · 输出 ' + format(p.output) + ' Token'],
+      ['费用估算',money(p)],['提问',format(p.questions),'对话任务 ' + format(p.tasks)],['成功发车',format(p.published),'上车 ' + format(p.joins)]]) +
+    '<div class="charts">' + bars('页面与功能',Object.entries(p.features)) + bars('业务接口',Object.entries(p.businessActions)) +
+      bars('AI 调用用途',Object.entries(p.aiPurposes)) + '</div>' +
+    '<div class="charts">' + chart('访问趋势',p.trend,[series('打开','opens'),series('点击','clicks',1)]) +
+      chart('接口趋势',p.trend,[series('业务','business'),series('AI','ai',2)],'bar') + '</div>' +
+    `<section class="card"><h2>最近打开明细</h2>${opened.length ? table(['北京时间','打开方式'],opened.map(row=>`<tr><td>${when(row.at)}</td><td>${row.kind==='return'?'返回前台':'启动小程序'}</td></tr>`)) : '<p class="note">暂无打开记录</p>'}
+      ${p.opensTimeline.length>100?'<p class="note">显示最近 100 条，可缩小日期范围。</p>':''}</section>` +
+    `<section class="card"><h2>玩家对话</h2>${thread ? renderThread() : '<button data-thread="latest">查看最近对话</button>'}</section>`;
+}
+
+function renderThread() {
+  return (thread.before ? '<button data-thread="older">更早</button>' : '') +
+    (thread.turns.length ? thread.turns.map(turn => `<article class="thread"><small>${when(turn.createdAt)} ${turn.feedback==='down'?' · 点踩':turn.feedback==='up'?' · 点赞':''}
+      ${turn.quality?.state==='issue'?' · '+safe(turn.quality.category || '质检异常'):''}</small><p><strong>玩家</strong>${safe(turn.text)}</p><p><strong>助手</strong>${safe(turn.reply?.text)}</p></article>`).join('') : '<p class="note">暂无对话记录</p>') +
+    (thread.after ? '<button data-thread="newer">更新</button>' : '');
+}
+
+async function loadThread(mode) {
+  const id = playerId;
+  const scroll = window.scrollY;
+  try {
+    const result = await request('conversation', { playerId:id,
+      ...(mode === 'older' ? { before:thread.before } : mode === 'newer' ? { after:thread.after } : {}) });
+    if (id !== playerId) return;
+    thread = result;
+    render();
+    window.scrollTo(0,scroll);
+  } catch (error) { showMessage(error.message); }
+}
+
+async function loadQuality() {
+  const day = filters.elements.to.value;
+  const start = filters.elements.from.value;
+  const ticket = revision;
+  const period = start === day ? 'day' : start.endsWith('-01') && start.slice(0,7) === day.slice(0,7) ? 'month' : 'week';
+  try {
+    const result = await request('metrics',{date:day,period});
+    if (tab !== 'quality' || ticket !== revision) return;
+    quality = result;
+    render();
+  } catch (error) { if (tab==='quality') showMessage(error.message); }
+}
+
+function qualityView() {
+  const t = data.totals;
+  return cards([['助手回复',format(t.replies)],['当前点赞',format(t.up)],['当前点踩',format(t.down)],['质检异常',format(t.qualityIssues)]]) +
+    (quality ? `<section class="card"><h2>首响和任务表现</h2><p class="note">统计周期 ${safe(quality.startDate)} 至 ${safe(quality.endDate)}</p>
+      ${table(['指标','数值','口径'],quality.metrics.filter(row=>row.group==='应答与任务'||row.key==='aiSuccessfulPlayers').map(row=>
+        `<tr><td>${safe(row.label)}</td><td>${row.value==null?'暂无':safe(row.value)+safe(row.unit)}</td><td>${safe(row.detail)}</td></tr>`))}</section>` : '');
+}
+
+function render() {
+  if (!data) return;
+  const cursor = document.activeElement?.id === 'player-search' ? document.activeElement.selectionStart : null;
+  content.innerHTML = ({overview, players:()=>playerId?playerDetail():playerTable(), ai, service, quality:qualityView})[tab]();
+  if (cursor !== null && $('#player-search')) {
+    $('#player-search').focus({preventScroll:true});
+    $('#player-search').setSelectionRange(cursor,cursor);
+  }
+}
+
+$('#login').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  button.disabled = true;
+  $('#gate-status').textContent = '正在核验账号';
+  try {
+    const session = await request('login',{account:form.elements.account.value.trim(),password:form.elements.password.value});
+    token = session.token;
+    gate.hidden = true;
+    app.hidden = false;
+    await refresh(true);
+  } catch (error) {
+    $('#gate-status').textContent = error.message;
+  } finally {
+    form.elements.password.value = '';
+    button.disabled = false;
+  }
+});
+$('#logout').addEventListener('click',()=>logout());
+$('#refresh').addEventListener('click',()=>refresh(true));
+$('#tabs').addEventListener('click', event => {
+  const selected = event.target.closest('button[data-tab]');
+  if (!selected) return;
+  tab = selected.dataset.tab;
+  $('#tabs').querySelectorAll('button').forEach(button=>button.setAttribute('aria-pressed',String(button===selected)));
+  render();
+  if (tab === 'quality') loadQuality();
+});
+filters.addEventListener('submit',event=>{event.preventDefault();refresh(true);});
+filters.addEventListener('click',event=>{
+  if (!event.target.dataset.days) return;
+  setDays(Number(event.target.dataset.days));
+  refresh(true);
+});
+content.addEventListener('click',event=>{
+  const action = event.target.closest('button');
+  if (!action) return;
+  if (action.dataset.player) {
+    playerId = action.dataset.player;
+    thread = null;
+    refresh(true);
+  } else if ('back' in action.dataset) {
+    playerId = '';
+    thread = null;
+    render();
+    refresh(true);
+  } else if (action.dataset.thread) loadThread(action.dataset.thread);
+});
+content.addEventListener('input',event=>{if(event.target.id==='player-search'){search=event.target.value;render();}});
+content.addEventListener('change',event=>{if(event.target.id==='player-sort'){sort=event.target.value;render();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
+setInterval(()=>{if(!document.hidden) refresh();},30000);
+setDays(7);
+if (location.protocol === 'file:') {
+  $('#gate-status').textContent = '这是本地预览。请从 GitHub Pages 上的看板网址登录。';
+} else if (!endpoint?.startsWith('https://')) {
+  $('#gate-status').textContent = '看板尚未连接云端登录接口，暂时无法登录。';
+} else {
+  $('#login').hidden = false;
+  $('#gate-status').textContent = '';
+}
