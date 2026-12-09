@@ -34,16 +34,33 @@ let sort = 'activeDays';
 let sortDirection = 'descending';
 let thread = null;
 let quality = null;
+const product = createProductDashboard({request, content, badge:$('#review-count'), safe, when, format});
+
+function selectTab(next) {
+  tab = next;
+  const isProduct = product.valid(next);
+  filters.hidden = $('#coverage').hidden = isProduct;
+  $('#tabs').querySelectorAll('button').forEach(button =>
+    button.setAttribute('aria-pressed', String(button.dataset.tab === next)));
+  if (isProduct) {
+    product.show(next);
+    return;
+  }
+  product.hide();
+  render();
+  if (tab === 'quality') loadQuality();
+}
 
 async function request(action, payload) {
   if (!endpoint?.startsWith('https://')) throw new Error('看板 HTTPS 接口尚未连接。');
+  const requestToken = token;
   const result = await fetch(endpoint, {
     method:'POST', cache:'no-store', credentials:'omit',
-    headers:{ 'Content-Type':'application/json', ...(token ? { Authorization:'Bearer ' + token } : {}) },
+    headers:{ 'Content-Type':'application/json', ...(requestToken ? { Authorization:'Bearer ' + requestToken } : {}) },
     body:JSON.stringify({ action, ...payload }), signal:AbortSignal.timeout(25000)
   });
   const response = await result.json().catch(() => null);
-  if (result.status === 401 && action !== 'login') logout('登录已过期，请重新登录。');
+  if (result.status === 401 && action !== 'login' && requestToken === token) logout('登录已过期，请重新登录。');
   if (!result.ok || !response) throw new Error(response?.error || '看板请求失败，请重试。');
   return response;
 }
@@ -54,6 +71,8 @@ function logout(message = '') {
   data = quality = thread = null;
   loading = false;
   playerId = search = '';
+  tab = 'overview';
+  product.reset();
   app.hidden = true;
   gate.hidden = false;
   content.replaceChildren();
@@ -294,7 +313,7 @@ function qualityView() {
 }
 
 function render() {
-  if (!data) return;
+  if (!data || product.valid(tab)) return;
   const cursor = document.activeElement?.id === 'player-search' ? document.activeElement.selectionStart : null;
   const scrollLeft = content.querySelector('.table-wrap')?.scrollLeft;
   content.innerHTML = ({overview, players:()=>playerId?playerDetail():playerTable(), ai, service, quality:qualityView})[tab]();
@@ -317,6 +336,8 @@ $('#login').addEventListener('submit', async event => {
     token = session.token;
     gate.hidden = true;
     app.hidden = false;
+    selectTab('overview');
+    product.refreshBadge();
     await refresh(true);
   } catch (error) {
     $('#gate-status').textContent = error.message;
@@ -326,14 +347,15 @@ $('#login').addEventListener('submit', async event => {
   }
 });
 $('#logout').addEventListener('click',()=>logout());
-$('#refresh').addEventListener('click',()=>refresh(true));
+$('#refresh').addEventListener('click',()=>{
+  if (product.valid(tab)) product.show(tab);
+  else refresh(true);
+  if (tab !== 'best-case') product.refreshBadge();
+});
 $('#tabs').addEventListener('click', event => {
   const selected = event.target.closest('button[data-tab]');
   if (!selected) return;
-  tab = selected.dataset.tab;
-  $('#tabs').querySelectorAll('button').forEach(button=>button.setAttribute('aria-pressed',String(button===selected)));
-  render();
-  if (tab === 'quality') loadQuality();
+  selectTab(selected.dataset.tab);
 });
 filters.addEventListener('submit',event=>{event.preventDefault();refresh(true);});
 filters.addEventListener('click',event=>{
@@ -359,8 +381,13 @@ content.addEventListener('click',event=>{
 });
 content.addEventListener('input',event=>{if(event.target.id==='player-search'){search=event.target.value;render();}});
 content.addEventListener('change',event=>{if(event.target.id==='player-sort')selectSort(event.target.value);});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
-setInterval(()=>{if(!document.hidden) refresh();},30000);
+function refreshVisible() {
+  if (!token || document.hidden) return;
+  if (!product.valid(tab)) refresh();
+  product.refreshBadge();
+}
+document.addEventListener('visibilitychange',refreshVisible);
+setInterval(refreshVisible,30000);
 setDays(7);
 if (location.protocol === 'file:') {
   $('#gate-status').textContent = '这是本地预览。请从 GitHub Pages 上的看板网址登录。';
