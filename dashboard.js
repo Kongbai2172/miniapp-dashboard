@@ -20,7 +20,11 @@ const labels = {
   listRides:'查看车辆', getRide:'查看车辆详情', joinRide:'报名上车', leaveRide:'退出车辆', createRide:'发车',
   createReservation:'预约发车', startToday:'转为今日车', listPolls:'查看投票', getPoll:'查看投票详情', votePoll:'提交投票',
   createPoll:'发起投票', listToolRooms:'查看活动', joinToolRoom:'参加活动', getSession:'检查登录',
-  getToolNotices:'检查活动通知', chat:'发车助手', asr:'语音识别', quality:'对话质检'
+  getAnnouncement:'读取公告', getToolRoom:'房间详情与轮询', createForumPost:'发布帖子', createForumComment:'帖子评论',
+  createAlbumPost:'发布相册', createAlbumComment:'相册评论', listForumPosts:'浏览帖子', getForumPost:'帖子详情',
+  createRaffle:'发起抽奖', joinRaffle:'参加抽奖', createGroups:'发起分组', joinGroups:'参加分组',
+  agentTurn:'助手对话请求', confirmAgentRide:'确认助手操作', getAgentProfile:'读取助手档案', transcribeAgentVoice:'语音转写请求',
+  listAlbumPosts:'浏览相册', getAlbumPost:'相册详情', joinGroup:'注册入群', getToolNotices:'检查活动通知', chat:'发车助手', asr:'语音识别', quality:'对话质检'
 };
 
 let token = '';
@@ -99,8 +103,8 @@ async function refresh(force = false) {
     if (ticket !== revision) return;
     data = response;
     $('#updated').textContent = '更新于 ' + when(data.updatedAt);
-    showMessage(data.activitySince ? '打开、点击和业务接口记录始于 ' + when(data.activitySince) + ' · 北京时间'
-      : '打开、点击和业务接口尚无采集记录 · 北京时间');
+    showMessage('北京时间 · 服务端从 ' + when(data.serverSince) + ' 起记录 · 客户端从 ' + when(data.activitySince) +
+      ' 起记录。估算访问与实际打开独立统计，不相加。— 表示未采集。');
     if (tab === 'quality') loadQuality();
     render();
   } catch (error) {
@@ -161,12 +165,35 @@ function series(label, key, index = 0) {
   return [label,palette[index],row => row[key]];
 }
 
+function measured(row, field) {
+  if (field === 'opens' || field === 'returns') return row.opens ? row[field] : null;
+  if (field === 'clicks' || field === 'pages') return row.clientEvents ? row[field] : null;
+  return data.serverSince && date.format(new Date(data.serverSince)) <= (row.date || data.to) ? row[field] : null;
+}
+
+const metric = (row,field) => format(measured(row,field));
+const visitNote = '<p class="note">估算访问按注册玩家的服务端请求计算，间隔满 30 分钟开启新会话，跨午夜延续。房间轮询和通知检查不续期。实际打开由客户端上报，含启动和返回前台。</p>';
+function visitChart(rows) {
+  return chart('访问趋势',rows,[['估算访问',palette[0],r=>measured(r,'estimatedVisits')],
+    ['实际打开',palette[1],r=>measured(r,'opens')],['活跃玩家',palette[2],r=>r.activePlayers || (r.serverRequests || r.clientEvents ? 0 : null)]].slice(0,playerId?2:3));
+}
+
+function serverBreakdown(row) {
+  const entries = Object.entries(row.serverActions || {}).sort((a,b)=>b[1]-a[1]);
+  return '<section class="card"><h2>服务端接口明细</h2><p class="note">每次请求只计一次，含自动刷新。成功次数按接口返回统计，不代表新增人数。AI 模型调用另计。</p>' +
+    (entries.length ? table(['功能','请求','成功','失败'],entries.map(([key,total])=>{
+      const ok = row.serverSuccess[key] || 0;
+      return '<tr><td>'+safe(labels[key] || key)+'</td><td>'+format(total)+'</td><td>'+format(ok)+'</td><td>'+format(total-ok)+'</td></tr>';
+    })) : '<p class="note">所选时段暂无服务端请求</p>') + '</section>';
+}
+
 function overview() {
   const { totals:t, trend, visitors:v } = data;
-  return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers)],['打开次数',activity(t.opens), '返回前台 ' + activity(t.returns)],
-    ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',activity(t.clicks)],
+  return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers),'有访问或操作记录的去重成员'],['估算访问',metric(t,'estimatedVisits'),'服务端 · 30 分钟分段'],
+    ['实际打开',metric(t,'opens'), '含访客及返回前台 ' + metric(t,'returns')],['服务端请求',metric(t,'serverRequests'),'失败 ' + metric(t,'serverFailed')],
+    ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',metric(t,'clicks'),'客户端上报'],
     ['成功发车',format(t.published)],['上车次数',format(t.joins),'替补 ' + format(t.substitutes)],['AI 调用',format(t.ai)]]) +
-    '<div class="charts">' + chart('访问与活跃趋势', trend, [series('打开', 'opens'),series('活跃玩家', 'activePlayers',1)]) +
+    visitNote + '<div class="charts">' + visitChart(trend) +
     chart('每天发车与上车', trend,[series('发车','published'),series('上车','joins',2)],'bar') + '</div>' +
     bars('常用页面与功能',Object.entries(t.features));
 }
@@ -190,15 +217,16 @@ function ai() {
 
 function service() {
   const { totals:t, trend } = data;
-  return cards([['业务请求',activity(t.business)],['成功',activity(t.business-t.businessFailed)],
-    ['失败',activity(t.businessFailed)],['非即时点击触发',activity(t.automatic)]]) +
-    chart('每日业务请求',trend,[series('请求','business'),series('失败','businessFailed',1)],'bar') +
-    bars('接口调用排行',Object.entries(t.businessActions));
+  return cards([['服务端请求',metric(t,'serverRequests')],['成功',metric({...t,success:t.serverRequests-t.serverFailed},'success')],
+    ['失败',metric(t,'serverFailed')],['轮询与通知检查',metric(t,'pollingRequests')]]) +
+    chart('每日服务端请求',trend,[['请求',palette[0],r=>measured(r,'serverRequests')],['失败',palette[1],r=>measured(r,'serverFailed')]],'bar') +
+    serverBreakdown(t) + '<details class="card"><summary>客户端业务回报（独立留档，不计入服务端）</summary>' +
+    bars('客户端收到的接口响应',Object.entries(t.businessActions)) + '</details>';
 }
 
 const playerColumns = {
-  nickname:'玩家', registeredAt:'注册时间', activeDays:'活跃天数', opens:'打开', clicks:'点击',
-  business:'业务 API', ai:'AI API', tokens:'Token', cost:'费用估算', questions:'提问', published:'发车'
+  nickname:'玩家', registeredAt:'注册时间', activeDays:'活跃天数', estimatedVisits:'估算访问', opens:'实际打开', clicks:'点击',
+  serverRequests:'服务端请求', ai:'AI API', tokens:'Token', cost:'费用估算', questions:'提问', published:'发车'
 };
 
 function sortValue(row, field) {
@@ -208,7 +236,7 @@ function sortValue(row, field) {
   }
   if (field === 'tokens') return row.ai ? row.input + row.output : null;
   if (field === 'cost') return row.ai > row.unknownCosts ? row.costLow : null;
-  if (['opens','clicks','business'].includes(field) && activity(row[field]) === '—') return null;
+  if (['opens','clicks','estimatedVisits','serverRequests'].includes(field)) return measured(row,field);
   return row[field];
 }
 
@@ -244,11 +272,11 @@ function sortHeader([key, label]) {
 function playerTable() {
   const matches = data.players.filter(row => row.nickname.toLowerCase().includes(search.toLowerCase()))
     .sort(comparePlayers);
-  return `<section class="card"><h2>已注册玩家</h2><div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
+  return `<section class="card"><h2>已注册玩家</h2>${visitNote}<div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
     <label>排序 <select id="player-sort">${Object.entries(playerColumns).map(([key,label])=>`<option value="${key}" ${sort===key?'selected':''}>${label}</option>`).join('')}</select></label><span class="note">${format(matches.length)} 位</span></div>
     ${table(Object.entries(playerColumns),matches.map(row=>
       `<tr><td><button data-player="${safe(row.id)}">${safe(row.nickname)}</button></td><td>${when(row.registeredAt)}</td><td>${format(row.activeDays)}</td>
-      <td>${activity(row.opens)}</td><td>${activity(row.clicks)}</td><td>${activity(row.business)}</td><td>${format(row.ai)}</td>
+      <td>${metric(row,'estimatedVisits')}</td><td>${metric(row,'opens')}</td><td>${metric(row,'clicks')}</td><td>${metric(row,'serverRequests')}</td><td>${format(row.ai)}</td>
       <td>${row.ai ? format(row.input+row.output) : '—'}</td><td>${safe(money(row))}</td><td>${format(row.questions)}</td><td>${format(row.published)}</td></tr>`),sortHeader)}
     </section>`;
 }
@@ -257,17 +285,17 @@ function playerDetail() {
   const p = data.detail;
   if (!p) return '<section class="card"><button data-back>返回玩家列表</button></section>';
   const opened = p.opensTimeline.slice(0,100);
-  return `<div class="list-tools"><button data-back>返回玩家列表</button><h2>${safe(p.nickname)}</h2><span class="note">注册 ${when(p.registeredAt)} · 最近打开 ${when(p.lastOpen)}</span></div>` +
-    cards([['活跃天数',format(p.activeDays)],['打开次数',activity(p.opens),'返回前台 ' + activity(p.returns)],['功能点击',activity(p.clicks)],
-      ['页面访问',activity(p.pages)],['业务请求',activity(p.business),'失败 ' + activity(p.businessFailed)],
+  return `<div class="list-tools"><button data-back>返回玩家列表</button><h2>${safe(p.nickname)}</h2><span class="note">注册 ${when(p.registeredAt)} · 最近服务端访问 ${when(p.lastVisit)} · 最近实际打开 ${when(p.lastOpen)}</span></div>` +
+    cards([['活跃天数',format(p.activeDays)],['估算访问',metric(p,'estimatedVisits')],['实际打开',metric(p,'opens'),'含返回前台 ' + metric(p,'returns')],['功能点击',metric(p,'clicks')],
+      ['页面访问',metric(p,'pages')],['服务端请求',metric(p,'serverRequests'),'失败 ' + metric(p,'serverFailed')],
       ['AI 调用',format(p.ai),'输入 ' + format(p.input) + ' · 输出 ' + format(p.output) + ' Token'],
       ['费用估算',money(p)],['提问',format(p.questions),'对话任务 ' + format(p.tasks)],['成功发车',format(p.published),'上车 ' + format(p.joins)]]) +
-    '<div class="charts">' + bars('页面与功能',Object.entries(p.features)) + bars('业务接口',Object.entries(p.businessActions)) +
+    '<div class="charts">' + bars('页面与功能',Object.entries(p.features)) + bars('服务端请求',Object.entries(p.serverActions || {})) +
       bars('AI 调用用途',Object.entries(p.aiPurposes)) + '</div>' +
-    '<div class="charts">' + chart('访问趋势',p.trend,[series('打开','opens'),series('点击','clicks',1)]) +
-      chart('接口趋势',p.trend,[series('业务','business'),series('AI','ai',2)],'bar') + '</div>' +
-    `<section class="card"><h2>最近打开明细</h2>${opened.length ? table(['北京时间','打开方式'],opened.map(row=>`<tr><td>${when(row.at)}</td><td>${row.kind==='return'?'返回前台':'启动小程序'}</td></tr>`)) : '<p class="note">暂无打开记录</p>'}
-      ${p.opensTimeline.length>100?'<p class="note">显示最近 100 条，可缩小日期范围。</p>':''}</section>` +
+    '<div class="charts">' + visitChart(p.trend) +
+      chart('接口趋势',p.trend,[['服务端',palette[0],r=>measured(r,'serverRequests')],series('AI','ai',2)],'bar') + '</div>' +
+    `${visitNote}${serverBreakdown(p)}<div class="charts"><section class="card"><h2>估算访问开始时间</h2>${p.visitStarts?.length ? table(['北京时间 · 最近 100 次'],p.visitStarts.map(at=>'<tr><td>'+when(at)+'</td></tr>')) : '<p class="note">暂无新会话</p>'}</section><section class="card"><h2>实际打开明细</h2>${opened.length ? table(['北京时间','打开方式'],opened.map(row=>`<tr><td>${when(row.at)}</td><td>${row.kind==='return'?'返回前台':'启动小程序'}</td></tr>`)) : '<p class="note">暂无打开记录</p>'}
+      ${p.opensTimeline.length>100?'<p class="note">显示最近 100 条，可缩小日期范围。</p>':''}</section></div>` +
     `<section class="card"><h2>玩家对话</h2>${thread ? renderThread() : '<button data-thread="latest">查看最近对话</button>'}</section>`;
 }
 
