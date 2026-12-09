@@ -31,6 +31,7 @@ let loading = false;
 let revision = 0;
 let search = '';
 let sort = 'activeDays';
+let sortDirection = 'descending';
 let thread = null;
 let quality = null;
 
@@ -133,8 +134,8 @@ function bars(title, entries) {
     `<div><div class="bar-top"><span>${safe(labels[name] || name)}</span><strong>${format(n)}</strong></div><div class="track"><div class="fill" style="width:${n / (rows[0][1] || 1) * 100}%"></div></div></div>`).join('') : '<p class="note">暂无记录</p>'}</div></section>`;
 }
 
-function table(headers, rows) {
-  return `<div class="table-wrap"><table><thead><tr>${headers.map(s=>`<th scope="col">${safe(s)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+function table(headers, rows, renderHeader = label => `<th scope="col">${safe(label)}</th>`) {
+  return `<div class="table-wrap"><table><thead><tr>${headers.map(renderHeader).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 
 function series(label, key, index = 0) {
@@ -176,16 +177,60 @@ function service() {
     bars('接口调用排行',Object.entries(t.businessActions));
 }
 
+const playerColumns = {
+  nickname:'玩家', registeredAt:'注册时间', activeDays:'活跃天数', opens:'打开', clicks:'点击',
+  business:'业务 API', ai:'AI API', tokens:'Token', cost:'费用估算', questions:'提问', published:'发车'
+};
+
+function sortValue(row, field) {
+  if (field === 'registeredAt') {
+    const timestamp = Date.parse(row.registeredAt);
+    return Number.isFinite(timestamp) ? timestamp : null;
+  }
+  if (field === 'tokens') return row.ai ? row.input + row.output : null;
+  if (field === 'cost') return row.ai > row.unknownCosts ? row.costLow : null;
+  if (['opens','clicks','business'].includes(field) && activity(row[field]) === '—') return null;
+  return row[field];
+}
+
+function comparePlayers(a, b) {
+  const left = sortValue(a, sort);
+  const right = sortValue(b, sort);
+  if (left == null || right == null) {
+    if (left == null && right != null) return 1;
+    if (right == null && left != null) return -1;
+  }
+  const byName = a.nickname.localeCompare(b.nickname, 'zh');
+  const difference = sort === 'nickname' ? byName : (left ?? 0) - (right ?? 0);
+  return difference * (sortDirection === 'ascending' ? 1 : -1) || byName;
+}
+
+function selectSort(key, toggle = false) {
+  if (!Object.hasOwn(playerColumns, key)) return;
+  sortDirection = toggle && key === sort
+    ? (sortDirection === 'ascending' ? 'descending' : 'ascending')
+    : key === 'nickname' ? 'ascending' : 'descending';
+  sort = key;
+  render();
+  if (toggle) content.querySelector(`[data-sort="${key}"]`)?.focus({ preventScroll:true });
+}
+
+function sortHeader([key, label]) {
+  const current = key === sort;
+  const arrow = current ? (sortDirection === 'ascending' ? '↑' : '↓') : '↕';
+  const hint = key === 'cost' ? '，按估算区间下限' : '';
+  return `<th scope="col"${current ? ` aria-sort="${sortDirection}"` : ''}><button class="sort-header" data-sort="${key}" title="按${label}排序${hint}">${label}<span aria-hidden="true">${arrow}</span></button></th>`;
+}
+
 function playerTable() {
-  const keys = { activeDays:'活跃天数', opens:'打开次数', clicks:'点击次数', business:'业务调用', ai:'AI 调用', questions:'提问', published:'发车' };
   const matches = data.players.filter(row => row.nickname.toLowerCase().includes(search.toLowerCase()))
-    .sort((a,b) => b[sort]-a[sort] || a.nickname.localeCompare(b.nickname,'zh'));
+    .sort(comparePlayers);
   return `<section class="card"><h2>已注册玩家</h2><div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
-    <label>排序 <select id="player-sort">${Object.entries(keys).map(([key,label])=>`<option value="${key}" ${sort===key?'selected':''}>${label}</option>`).join('')}</select></label><span class="note">${format(matches.length)} 位</span></div>
-    ${table(['玩家','注册时间','活跃天数','打开','点击','业务 API','AI API','Token','费用估算','提问','发车'],matches.map(row=>
+    <label>排序 <select id="player-sort">${Object.entries(playerColumns).map(([key,label])=>`<option value="${key}" ${sort===key?'selected':''}>${label}</option>`).join('')}</select></label><span class="note">${format(matches.length)} 位</span></div>
+    ${table(Object.entries(playerColumns),matches.map(row=>
       `<tr><td><button data-player="${safe(row.id)}">${safe(row.nickname)}</button></td><td>${when(row.registeredAt)}</td><td>${format(row.activeDays)}</td>
       <td>${activity(row.opens)}</td><td>${activity(row.clicks)}</td><td>${activity(row.business)}</td><td>${format(row.ai)}</td>
-      <td>${row.ai ? format(row.input+row.output) : '—'}</td><td>${safe(money(row))}</td><td>${format(row.questions)}</td><td>${format(row.published)}</td></tr>`))}
+      <td>${row.ai ? format(row.input+row.output) : '—'}</td><td>${safe(money(row))}</td><td>${format(row.questions)}</td><td>${format(row.published)}</td></tr>`),sortHeader)}
     </section>`;
 }
 
@@ -251,7 +296,10 @@ function qualityView() {
 function render() {
   if (!data) return;
   const cursor = document.activeElement?.id === 'player-search' ? document.activeElement.selectionStart : null;
+  const scrollLeft = content.querySelector('.table-wrap')?.scrollLeft;
   content.innerHTML = ({overview, players:()=>playerId?playerDetail():playerTable(), ai, service, quality:qualityView})[tab]();
+  const tableWrap = content.querySelector('.table-wrap');
+  if (scrollLeft && tableWrap) tableWrap.scrollLeft = scrollLeft;
   if (cursor !== null && $('#player-search')) {
     $('#player-search').focus({preventScroll:true});
     $('#player-search').setSelectionRange(cursor,cursor);
@@ -296,7 +344,9 @@ filters.addEventListener('click',event=>{
 content.addEventListener('click',event=>{
   const action = event.target.closest('button');
   if (!action) return;
-  if (action.dataset.player) {
+  if (action.dataset.sort) {
+    selectSort(action.dataset.sort, true);
+  } else if (action.dataset.player) {
     playerId = action.dataset.player;
     thread = null;
     refresh(true);
@@ -308,7 +358,7 @@ content.addEventListener('click',event=>{
   } else if (action.dataset.thread) loadThread(action.dataset.thread);
 });
 content.addEventListener('input',event=>{if(event.target.id==='player-search'){search=event.target.value;render();}});
-content.addEventListener('change',event=>{if(event.target.id==='player-sort'){sort=event.target.value;render();}});
+content.addEventListener('change',event=>{if(event.target.id==='player-sort')selectSort(event.target.value);});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
 setInterval(()=>{if(!document.hidden) refresh();},30000);
 setDays(7);
