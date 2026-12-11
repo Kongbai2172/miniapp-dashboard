@@ -151,11 +151,12 @@ function cards(entries) {
     `<article class="card metric"><h2>${safe(label)}</h2><strong>${safe(value)}</strong>${note ? `<small>${safe(note)}</small>` : ''}</article>`).join('') + '</div>';
 }
 
-function chart(title, rows, series, type = 'line') {
-  const w = 550, h = 212, left = 47, top = 15, bottom = 174, right = w - 14;
+function chart(title, rows, series, type = 'line', showDailyValues = false) {
+  const w = showDailyValues ? Math.max(370, 62 * rows.length + 63) : 550;
+  const h = 212, left = 47, top = showDailyValues ? 35 : 15, bottom = 174, right = w - 14;
   const values = rows.flatMap(row => series.map(([, , value]) => value(row))).filter(Number.isFinite);
   if (!values.length) return `<section class="card"><h2>${safe(title)}</h2><p class="note">暂无记录</p></section>`;
-  const max = Math.max(...values, .000001);
+  const max = showDailyValues ? Math.max(4, 4 * Math.ceil(Math.max(...values) / 4)) : Math.max(...values, .000001);
   const leftStep = (right - left) / Math.max(1, rows.length);
   const x = i => left + (i + .5) * leftStep;
   const y = n => bottom - (n / max) * (bottom - top);
@@ -164,7 +165,7 @@ function chart(title, rows, series, type = 'line') {
     const value = max < 1 ? unit.toPrecision(2) : num.format(Math.round(unit * 10) / 10);
     return `<path d="M${left},${y(unit)}H${right}" stroke="#e3e8f4"/><text x="${left-7}" y="${y(unit)+4}" text-anchor="end">${safe(value)}</text>`;
   }).join('');
-  const axis = rows.map((row, i) => (i % Math.ceil(rows.length / 6) === 0 || i === rows.length - 1)
+  const axis = rows.map((row, i) => (showDailyValues || i % Math.ceil(rows.length / 6) === 0 || i === rows.length - 1)
     ? `<text x="${x(i)}" y="199" text-anchor="middle">${safe(row.date.slice(5))}</text>` : '').join('');
   const marks = series.map(([, color, value], seriesIndex) => {
     const points = rows.map((row, i) => Number.isFinite(value(row)) ? [x(i), y(value(row)), row.date, value(row)] : null);
@@ -176,11 +177,13 @@ function chart(title, rows, series, type = 'line') {
       const barWidth = Math.min(23, leftStep / (series.length + .6));
       return type === 'bar'
         ? `<rect x="${cx + (seriesIndex - series.length / 2) * barWidth}" y="${cy}" width="${barWidth - 1}" height="${bottom-cy}" rx="2" fill="${color}">${tip}</rect>`
-        : `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${color}">${tip}</circle>`;
+        : `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${color}">${tip}</circle>` +
+          (showDailyValues ? `<text x="${cx}" y="${cy-10}" text-anchor="middle" style="fill:${color};font-weight:700;paint-order:stroke;stroke:#fff;stroke-width:4px">${safe(num.format(n))}</text>` : '');
     }).join('');
   }).join('');
   const legend = series.map(([name,color]) => `<span><i style="background:${color}"></i>${safe(name)}</span>`).join('');
-  return `<section class="card"><h2>${safe(title)}</h2><div class="legend">${legend}</div><svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${safe(title)}">${grid}${marks}${axis}</svg></section>`;
+  const plot = `<svg class="chart" ${showDailyValues ? `style="min-width:${w}px;max-width:${w}px"` : ''} viewBox="0 0 ${w} ${h}" role="img" aria-label="${safe(title)}">${grid}${marks}${axis}</svg>`;
+  return `<section class="card" style="min-width:0"><h2>${safe(title)}</h2>${showDailyValues ? `<div style="overflow-x:auto" tabindex="0" role="region" aria-label="${safe(title)}，可横向滚动">${plot}</div>` : `<div class="legend">${legend}</div>${plot}`}</section>`;
 }
 
 function bars(title, entries) {
@@ -221,13 +224,13 @@ function serverBreakdown(row) {
 
 function overview() {
   const { totals:t, trend, visitors:v } = data;
-  const dailyTrend = chart('核心指标趋势', trend, [
+  const dailyTrend = [
     series('注册人数','registered'),
     series('活跃玩家','activePlayers',1),
     series('成功发车','published',2),
     series('上车次数','joins',3),
     series('AI API 调用','ai',4)
-  ]);
+  ].map(item=>chart(item[0],trend,[item],'line',true)).join('');
   return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers),'有访问或操作记录的去重成员'],['估算访问',metric(t,'estimatedVisits'),'服务端 · 30 分钟分段'],
     ['实际打开',metric(t,'opens'), '含访客及返回前台 ' + metric(t,'returns')],['服务端请求',metric(t,'serverRequests'),'失败 ' + metric(t,'serverFailed')],
     ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',metric(t,'clicks'),'客户端上报'],
