@@ -7,13 +7,15 @@
   <meta name="robots" content="noindex,nofollow">
   <meta name="analytics-endpoint" content="https://cloud1-d0gvj7nwy708a5c7d-1540050134.ap-shanghai.app.tcloudbase.com/admin-analytics">
   <title>车队数据看板 · 不上车都飞啦</title>
-  <link rel="stylesheet" href="./dashboard.css?v=trends-compact">
+  <link rel="stylesheet" href="./glass-kit.css?v=glass-1">
+  <link rel="stylesheet" href="./dashboard.css?v=glass-1">
   <script defer src="./product.js"></script>
   <script defer src="./dashboard.js?v=trends-compact"></script>
+  <script defer src="./glass-kit.js?v=glass-1"></script>
 </head>
 <body>
   <main id="gate" class="gate glass">
-    <img src="./mascot.png" alt="" width="105" height="105">
+    <div class="glass-emblem" data-glass-emblem="login"><img src="./mascot.png" alt="" width="105" height="105"></div>
     <p>不上车都飞啦</p>
     <h1>车队数据看板</h1>
     <form id="login" hidden>
@@ -25,7 +27,7 @@
   </main>
   <main id="dashboard" hidden>
     <header class="header glass">
-      <div class="brand"><img src="./mascot.png" alt="" width="48" height="48"><div><small>不上车都飞啦 · 管理中心</small><h1>车队数据看板</h1></div></div>
+      <div class="brand"><div class="glass-emblem" data-glass-emblem="header"><img src="./mascot.png" alt="" width="48" height="48"></div><div><small>不上车都飞啦 · 管理中心</small><h1>车队数据看板</h1></div></div>
       <div class="tools"><time id="updated"></time><button id="refresh">立即刷新</button><button id="logout">退出</button></div>
     </header>
     <nav id="tabs" aria-label="看板栏目">
