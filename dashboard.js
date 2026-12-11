@@ -9,7 +9,7 @@ const filters = $('#filters');
 const num = new Intl.NumberFormat('zh-CN');
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'short' });
 const date = new Intl.DateTimeFormat('sv-SE', { timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit' });
-const palette = ['#326fbd', '#7953b0', '#128271', '#bc4b72', '#9a560f'];
+const palette = ['#326fbd', '#7953b0', '#128271', '#bc4b72', '#9a560f', '#187485'];
 const format = value => value == null ? '—' : num.format(value);
 const when = value => value ? time.format(new Date(value)) : '—';
 const safe = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
@@ -165,8 +165,9 @@ function cards(entries) {
 }
 
 function chart(title, rows, series, type = 'line', showDailyValues = false) {
-  const w = showDailyValues ? Math.max(370, 62 * rows.length + 63) : 550;
-  const h = 212, left = 47, top = showDailyValues ? 35 : 15, bottom = 174, right = w - 14;
+  const w = showDailyValues ? 370 : 550;
+  const h = showDailyValues ? 149 : 212;
+  const left = 47, top = showDailyValues ? 27 : 15, bottom = showDailyValues ? 114 : 174, right = w - 14;
   const values = rows.flatMap(row => series.map(([, , value]) => value(row))).filter(Number.isFinite);
   if (!values.length) return `<section class="card"><h2>${safe(title)}</h2><p class="note">暂无记录</p></section>`;
   const max = showDailyValues ? Math.max(4, 4 * Math.ceil(Math.max(...values) / 4)) : Math.max(...values, .000001);
@@ -180,16 +181,16 @@ function chart(title, rows, series, type = 'line', showDailyValues = false) {
   }).join('');
   const days = rows.map(row=>new Date(row.date + 'T00:00:00Z').getTime() / dayMs);
   const weekdayFor = day => (day+4)%7;
-  const bands = showDailyValues ? days.map((day,i)=>{
-    const weekday = weekdayFor(day);
-    if (i && weekday !== 1) return '';
-    const count = Math.min(rows.length-i, weekday === 0 ? 1 : 8-weekday);
-    const week = Math.floor((day+3)/7);
-    return `<rect x="${left+i*leftStep+1}" y="10" width="${count*leftStep-2}" height="200" rx="8" fill="${weekTints[week%weekTints.length]}" stroke="#cbd6eb"/>`;
+  const weeks = days.map(day=>Math.floor((day+3)/7));
+  const bands = showDailyValues ? weeks.map((week,i)=>{
+    if (i && weeks[i-1] === week) return '';
+    const end = weeks.findIndex((next,j)=>j>i && next!==week);
+    const count = (end===-1 ? weeks.length : end)-i;
+    return `<rect x="${left+i*leftStep+1}" y="8" width="${count*leftStep-2}" height="139" rx="7" fill="${weekTints[week%weekTints.length]}" stroke="#cbd6eb"/>`;
   }).join('') : '';
   const axis = rows.map((row, i) => (showDailyValues || i % Math.ceil(rows.length / 6) === 0 || i === rows.length - 1)
-    ? `<text x="${x(i)}" y="${showDailyValues ? 190 : 199}" text-anchor="middle">${safe(row.date.slice(5))}</text>` +
-      (showDailyValues ? `<text x="${x(i)}" y="205" text-anchor="middle">${dayNames[weekdayFor(days[i])]}</text>` : '') : '').join('');
+    ? `<text x="${x(i)}" y="${showDailyValues ? 129 : 199}" text-anchor="middle">${safe(row.date.slice(5))}</text>` +
+      (showDailyValues ? `<text x="${x(i)}" y="143" text-anchor="middle">${dayNames[weekdayFor(days[i])]}</text>` : '') : '').join('');
   const marks = series.map(([, color, value], seriesIndex) => {
     const points = rows.map((row, i) => Number.isFinite(value(row)) ? [x(i), y(value(row)), row.date, value(row)] : null);
     const path = points.reduce((state, point) => point
@@ -251,10 +252,9 @@ function paintTrends() {
   const count = Math.min(trendRows.length, matchMedia('(max-width: 560px)').matches ? 5 : 7);
   const lastStart = trendRows.length-count;
   trendOffset = Math.min(lastStart, Math.max(0,trendOffset));
-  const start = lastStart-trendOffset;
-  const rows = trendRows.slice(start,start+count);
+  const rows = trendRows.slice(trendOffset,trendOffset+count);
   slider.max = String(lastStart);
-  slider.value = String(start);
+  slider.value = String(trendOffset);
   slider.setAttribute('aria-valuetext',rows[0].date+' 至 '+rows.at(-1).date);
   $('#trend-range').textContent = rows[0].date+' 至 '+rows.at(-1).date;
   $('#trend-plots').innerHTML = [
@@ -262,7 +262,8 @@ function paintTrends() {
     series('活跃玩家','activePlayers',1),
     series('成功发车','published',2),
     series('上车次数','joins',3),
-    series('AI API 调用','ai',4)
+    series('AI API 调用','ai',4),
+    series('实际打开','opens',5)
   ].map(item=>chart(item[0],rows,[item],'line',true)).join('');
 }
 
@@ -279,11 +280,11 @@ async function loadTrends() {
     if (rows.length !== 60 || rows.some((row,i)=>row.date !== day(59-i))) {
       throw new Error('趋势日期不完整，请点击立即刷新重试。');
     }
-    trendRows = rows;
+    trendRows = rows.reverse();
     content.innerHTML = `<section class="card trend-controls">
       <div class="trend-heading"><label for="trend-slider">近两个月趋势</label><output id="trend-range" for="trend-slider"></output></div>
-      <input id="trend-slider" type="range" min="0" step="1" aria-label="选择五张图共同显示的日期">
-      <div class="trend-ends"><span>${day(59)} · 最早</span><span>${day(0)} · 最新</span></div>
+      <input id="trend-slider" type="range" min="0" step="1" aria-label="选择六张图共同显示的日期，向右查看更早日期">
+      <div class="trend-ends"><span>${day(0)} · 最新</span><span>${day(59)} · 最早</span></div>
     </section><div id="trend-plots" class="trend-plots"></div>`;
     paintTrends();
   } catch (error) {
@@ -528,7 +529,7 @@ content.addEventListener('click',event=>{
 });
 content.addEventListener('input',event=>{
   if (event.target.id === 'trend-slider') {
-    trendOffset = Number(event.target.max)-Number(event.target.value);
+    trendOffset = Number(event.target.value);
     paintTrends();
   } else if (event.target.id === 'player-search') {
     search = event.target.value;
