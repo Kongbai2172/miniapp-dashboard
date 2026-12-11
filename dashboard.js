@@ -87,10 +87,37 @@ function showMessage(message) {
   $('#coverage').textContent = message;
 }
 
-function setDays(days) {
+const offsets = new Set();
+let preset = 7;
+let weekAnchor = '';
+const weekday = new Intl.DateTimeFormat('zh-CN',{weekday:'short',timeZone:'Asia/Shanghai'});
+function syncWeek() {
   const now = Date.now();
-  filters.elements.to.value = date.format(now);
-  filters.elements.from.value = date.format(now - (days - 1) * 86400000);
+  const ago = i => now - i * 86400000;
+  const week = $('#week-days');
+  if (weekAnchor !== date.format(now)) {
+    weekAnchor = date.format(now);
+    week.innerHTML = Array.from({length:7},(_,i)=>{
+      const label = ['今天','昨天','前天','大前天'][i] || weekday.format(ago(i));
+      const day = date.format(ago(i));
+      return `<button type="button" data-offset="${i}" title="${day}"><span>${label}</span><small>${day.slice(5).replace('-','/')}</small></button>`;
+    }).join('');
+  }
+  for (const button of week.children) button.setAttribute('aria-pressed', String(offsets.has(+button.dataset.offset)));
+  filters.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.days===preset)));
+  $('#day-count').textContent = offsets.size ? '已选 ' + offsets.size + ' 天' : '可多选';
+  const dates = [...offsets].map(i=>date.format(ago(i))).sort();
+  if (dates.length || preset) {
+    filters.elements.from.value = dates[0] || date.format(ago(preset-1));
+    filters.elements.to.value = dates.at(-1) || weekAnchor;
+  }
+  return {from:filters.elements.from.value,to:filters.elements.to.value,...(dates.length ? {dates} : {})};
+}
+
+function setDays(days) {
+  offsets.clear();
+  preset = days;
+  syncWeek();
 }
 
 async function refresh(force = false) {
@@ -98,12 +125,17 @@ async function refresh(force = false) {
   const ticket = ++revision;
   loading = true;
   try {
-    const payload = { from:filters.elements.from.value, to:filters.elements.to.value, playerId };
+    const payload = { ...syncWeek(), playerId };
     const response = await request('dashboard', payload);
     if (ticket !== revision) return;
+    if (payload.dates && response.trend.map(row=>row.date).join() !== payload.dates.join()) {
+      throw new Error('服务器未按所选日期返回数据，请稍后重试。');
+    }
     data = response;
+    quality = null;
     $('#updated').textContent = '更新于 ' + when(data.updatedAt);
-    showMessage('北京时间 · 服务端从 ' + when(data.serverSince) + ' 起记录 · 客户端从 ' + when(data.activitySince) +
+    showMessage((payload.dates ? '仅统计 ' + payload.dates.map(d=>d.slice(5)).join('、') + ' · ' : '') +
+      '北京时间 · 服务端从 ' + when(data.serverSince) + ' 起记录 · 客户端从 ' + when(data.activitySince) +
       ' 起记录。估算访问与实际打开独立统计，不相加。— 表示未采集。');
     if (tab === 'quality') loadQuality();
     render();
@@ -320,13 +352,14 @@ async function loadThread(mode) {
 }
 
 async function loadQuality() {
-  const day = filters.elements.to.value;
-  const start = filters.elements.from.value;
+  if (!data) return;
+  const {from,to,trend} = data;
+  const dates = trend.map(row=>row.date);
   const ticket = revision;
-  const period = start === day ? 'day' : start.endsWith('-01') && start.slice(0,7) === day.slice(0,7) ? 'month' : 'week';
   try {
-    const result = await request('metrics',{date:day,period});
+    const result = await request('metrics',{from,to,...(dates.length<=7 ? {dates} : {})});
     if (tab !== 'quality' || ticket !== revision) return;
+    if (result.trend.map(row=>row.date).join() !== dates.join()) throw new Error('助手质量日期不匹配，请重新查询。');
     quality = result;
     render();
   } catch (error) { if (tab==='quality') showMessage(error.message); }
@@ -335,7 +368,7 @@ async function loadQuality() {
 function qualityView() {
   const t = data.totals;
   return cards([['助手回复',format(t.replies)],['当前点赞',format(t.up)],['当前点踩',format(t.down)],['质检异常',format(t.qualityIssues)]]) +
-    (quality ? `<section class="card"><h2>首响和任务表现</h2><p class="note">统计周期 ${safe(quality.startDate)} 至 ${safe(quality.endDate)}</p>
+    (quality ? `<section class="card"><h2>首响和任务表现</h2><p class="note">统计日期 ${safe(quality.trend.length<=7 ? quality.trend.map(r=>r.date).join('、') : quality.startDate+' 至 '+quality.endDate)}</p>
       ${table(['指标','数值','口径'],quality.metrics.filter(row=>row.group==='应答与任务'||row.key==='aiSuccessfulPlayers').map(row=>
         `<tr><td>${safe(row.label)}</td><td>${row.value==null?'暂无':safe(row.value)+safe(row.unit)}</td><td>${safe(row.detail)}</td></tr>`))}</section>` : '');
 }
@@ -386,9 +419,22 @@ $('#tabs').addEventListener('click', event => {
   selectTab(selected.dataset.tab);
 });
 filters.addEventListener('submit',event=>{event.preventDefault();refresh(true);});
+filters.addEventListener('input',()=>setDays(0));
 filters.addEventListener('click',event=>{
-  if (!event.target.dataset.days) return;
-  setDays(Number(event.target.dataset.days));
+  const button = event.target.closest('button[type="button"]');
+  if (!button) return;
+  if ('offset' in button.dataset) {
+    const offset = Number(button.dataset.offset);
+    preset = 0;
+    if (offsets.has(offset)) offsets.delete(offset);
+    else offsets.add(offset);
+    if (!offsets.size) preset = 7;
+    syncWeek();
+  } else if (button.dataset.days) setDays(Number(button.dataset.days));
+  else return;
+  data = quality = null;
+  content.replaceChildren();
+  showMessage('正在查询所选日期…');
   refresh(true);
 });
 content.addEventListener('click',event=>{

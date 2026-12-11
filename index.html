@@ -41,7 +41,11 @@
       <button data-tab="safety" aria-pressed="false">内容安全</button>
     </nav>
     <form class="filters glass" id="filters">
-      <div class="presets"><button type="button" data-days="1">今日</button><button type="button" data-days="7">近 7 天</button><button type="button" data-days="30">近 30 天</button></div>
+      <div class="quick-week">
+        <div class="week-caption"><strong>最近七天</strong><span id="day-count" aria-live="polite">可多选</span></div>
+        <div id="week-days" role="group" aria-label="最近七天，可多选"></div>
+      </div>
+      <div class="presets"><button type="button" data-days="7">近 7 天</button><button type="button" data-days="30">近 30 天</button></div>
       <label>开始<input type="date" name="from" required></label><label>结束<input type="date" name="to" required></label>
       <button class="primary">查询</button>
     </form>
