@@ -9,7 +9,7 @@ const filters = $('#filters');
 const num = new Intl.NumberFormat('zh-CN');
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'short' });
 const date = new Intl.DateTimeFormat('sv-SE', { timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit' });
-const palette = ['#326fbd', '#7953b0', '#128271'];
+const palette = ['#326fbd', '#7953b0', '#128271', '#bc4b72', '#9a560f'];
 const format = value => value == null ? '—' : num.format(value);
 const when = value => value ? time.format(new Date(value)) : '—';
 const safe = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
@@ -221,11 +221,18 @@ function serverBreakdown(row) {
 
 function overview() {
   const { totals:t, trend, visitors:v } = data;
+  const dailyTrend = chart('核心指标趋势', trend, [
+    series('注册人数','registered'),
+    series('活跃玩家','activePlayers',1),
+    series('成功发车','published',2),
+    series('上车次数','joins',3),
+    series('AI API 调用','ai',4)
+  ]);
   return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers),'有访问或操作记录的去重成员'],['估算访问',metric(t,'estimatedVisits'),'服务端 · 30 分钟分段'],
     ['实际打开',metric(t,'opens'), '含访客及返回前台 ' + metric(t,'returns')],['服务端请求',metric(t,'serverRequests'),'失败 ' + metric(t,'serverFailed')],
     ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',metric(t,'clicks'),'客户端上报'],
     ['成功发车',format(t.published)],['上车次数',format(t.joins),'替补 ' + format(t.substitutes)],['AI 调用',format(t.ai)]]) +
-    visitNote + '<div class="charts">' + visitChart(trend) +
+    dailyTrend + visitNote + '<div class="charts">' + visitChart(trend) +
     chart('每天发车与上车', trend,[series('发车','published'),series('上车','joins',2)],'bar') + '</div>' +
     bars('常用页面与功能',Object.entries(t.features));
 }
