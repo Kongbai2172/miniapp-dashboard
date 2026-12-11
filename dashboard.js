@@ -31,6 +31,7 @@ let token = '';
 let tab = 'overview';
 let playerId = '';
 let data = null;
+let dataScope = '';
 let loading = false;
 let revision = 0;
 let search = '';
@@ -47,6 +48,7 @@ const dayNames = ['周日','周一','周二','周三','周四','周五','周六'
 const product = createProductDashboard({request, content, badge:$('#review-count'), safe, when, format});
 
 function selectTab(next) {
+  const previousScope = queryScope();
   tab = next;
   const isProduct = product.valid(next);
   filters.hidden = $('#coverage').hidden = isProduct || next === 'trends';
@@ -59,6 +61,11 @@ function selectTab(next) {
   product.hide();
   if (next === 'trends') {
     loadTrends();
+    return;
+  }
+  if (previousScope !== queryScope() || (dataScope && dataScope !== queryScope())) {
+    if (dataScope !== queryScope()) content.replaceChildren();
+    refresh(true);
     return;
   }
   render();
@@ -83,6 +90,7 @@ function logout(message = '') {
   revision++;
   token = '';
   data = quality = thread = null;
+  dataScope = '';
   trendRequest++;
   trendRows = [];
   trendOffset = 0;
@@ -133,27 +141,44 @@ function setDays(days) {
   syncWeek();
 }
 
+function queryScope() {
+  return tab === 'players' && !playerId ? 'playerSummary' : 'dashboard';
+}
+
+function dateSelection({from,to,dates}) {
+  if (dates?.length) return dates.join('、');
+  return from === to ? from : from + ' 至 ' + to;
+}
+
 async function refresh(force = false) {
   if (!token || (loading && !force)) return;
   const ticket = ++revision;
   loading = true;
+  const scope = queryScope();
+  const payload = { ...syncWeek(), playerId };
+  const requested = dateSelection(payload);
+  const displayed = data?.displayedDates;
+  if (force && !product.valid(tab) && tab !== 'trends') {
+    showMessage('正在查询 ' + requested + (displayed && content.firstElementChild
+      ? ' · 下方仍显示 ' + displayed : '') + '…');
+  }
   try {
-    const payload = { ...syncWeek(), playerId };
-    const response = await request('dashboard', payload);
+    const response = await request(scope, payload);
     if (ticket !== revision) return;
     if (payload.dates && response.trend.map(row=>row.date).join() !== payload.dates.join()) {
       throw new Error('服务器未按所选日期返回数据，请稍后重试。');
     }
-    data = response;
+    data = {...response,displayedDates:requested};
+    dataScope = scope;
     quality = null;
     $('#updated').textContent = '更新于 ' + when(data.updatedAt);
-    showMessage((payload.dates ? '仅统计 ' + payload.dates.map(d=>d.slice(5)).join('、') + ' · ' : '') +
+    showMessage('当前显示 ' + requested + ' · ' +
       '北京时间 · 服务端从 ' + when(data.serverSince) + ' 起记录 · 客户端从 ' + when(data.activitySince) +
       ' 起记录。估算访问与实际打开独立统计，不相加。— 表示未采集。');
     if (tab === 'quality') loadQuality();
     if (tab !== 'trends') render();
   } catch (error) {
-    if (ticket === revision) showMessage(error.message);
+    if (ticket === revision) showMessage(error.message + (displayed && content.firstElementChild ? ' 下方仍显示 ' + displayed + '。' : ''));
   } finally {
     if (ticket === revision) loading = false;
   }
@@ -377,7 +402,7 @@ function sortHeader([key, label]) {
 function playerTable() {
   const matches = data.players.filter(row => row.nickname.toLowerCase().includes(search.toLowerCase()))
     .sort(comparePlayers);
-  return `<section class="card"><h2>已注册玩家</h2>${visitNote}<div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
+  return `<section class="card"><h2>已注册玩家</h2><p class="note">表格统计日期 ${safe(data.displayedDates)}</p>${visitNote}<div class="list-tools"><input id="player-search" aria-label="搜索玩家" placeholder="搜索昵称" value="${safe(search)}">
     <label>排序 <select id="player-sort">${Object.entries(playerColumns).map(([key,label])=>`<option value="${key}" ${sort===key?'selected':''}>${label}</option>`).join('')}</select></label><span class="note">${format(matches.length)} 位</span></div>
     ${table(Object.entries(playerColumns),matches.map(row=>
       `<tr><td><button data-player="${safe(row.id)}">${safe(row.nickname)}</button></td><td>${when(row.registeredAt)}</td><td>${format(row.activeDays)}</td>
@@ -447,7 +472,7 @@ function qualityView() {
 }
 
 function render() {
-  if (!data || product.valid(tab) || tab === 'trends') return;
+  if (!data || dataScope !== queryScope() || product.valid(tab) || tab === 'trends') return;
   const cursor = document.activeElement?.id === 'player-search' ? document.activeElement.selectionStart : null;
   const scrollLeft = content.querySelector('.table-wrap')?.scrollLeft;
   content.innerHTML = ({overview, players:()=>playerId?playerDetail():playerTable(), ai, service, quality:qualityView})[tab]();
@@ -506,9 +531,6 @@ filters.addEventListener('click',event=>{
     syncWeek();
   } else if (button.dataset.days) setDays(Number(button.dataset.days));
   else return;
-  data = quality = null;
-  content.replaceChildren();
-  showMessage('正在查询所选日期…');
   refresh(true);
 });
 content.addEventListener('click',event=>{
