@@ -38,12 +38,18 @@ let sort = 'activeDays';
 let sortDirection = 'descending';
 let thread = null;
 let quality = null;
+let trendRows = [];
+let trendOffset = 0;
+let trendRequest = 0;
+const dayMs = 86400000;
+const weekTints = ['#eaf2ff','#eeeafd','#e5f5f0','#fff2e2'];
+const dayNames = ['周日','周一','周二','周三','周四','周五','周六'];
 const product = createProductDashboard({request, content, badge:$('#review-count'), safe, when, format});
 
 function selectTab(next) {
   tab = next;
   const isProduct = product.valid(next);
-  filters.hidden = $('#coverage').hidden = isProduct;
+  filters.hidden = $('#coverage').hidden = isProduct || next === 'trends';
   $('#tabs').querySelectorAll('button').forEach(button =>
     button.setAttribute('aria-pressed', String(button.dataset.tab === next)));
   if (isProduct) {
@@ -51,6 +57,10 @@ function selectTab(next) {
     return;
   }
   product.hide();
+  if (next === 'trends') {
+    loadTrends();
+    return;
+  }
   render();
   if (tab === 'quality') loadQuality();
 }
@@ -73,6 +83,9 @@ function logout(message = '') {
   revision++;
   token = '';
   data = quality = thread = null;
+  trendRequest++;
+  trendRows = [];
+  trendOffset = 0;
   loading = false;
   playerId = search = '';
   tab = 'overview';
@@ -138,7 +151,7 @@ async function refresh(force = false) {
       '北京时间 · 服务端从 ' + when(data.serverSince) + ' 起记录 · 客户端从 ' + when(data.activitySince) +
       ' 起记录。估算访问与实际打开独立统计，不相加。— 表示未采集。');
     if (tab === 'quality') loadQuality();
-    render();
+    if (tab !== 'trends') render();
   } catch (error) {
     if (ticket === revision) showMessage(error.message);
   } finally {
@@ -165,8 +178,18 @@ function chart(title, rows, series, type = 'line', showDailyValues = false) {
     const value = max < 1 ? unit.toPrecision(2) : num.format(Math.round(unit * 10) / 10);
     return `<path d="M${left},${y(unit)}H${right}" stroke="#e3e8f4"/><text x="${left-7}" y="${y(unit)+4}" text-anchor="end">${safe(value)}</text>`;
   }).join('');
+  const days = rows.map(row=>new Date(row.date + 'T00:00:00Z').getTime() / dayMs);
+  const weekdayFor = day => (day+4)%7;
+  const bands = showDailyValues ? days.map((day,i)=>{
+    const weekday = weekdayFor(day);
+    if (i && weekday !== 1) return '';
+    const count = Math.min(rows.length-i, weekday === 0 ? 1 : 8-weekday);
+    const week = Math.floor((day+3)/7);
+    return `<rect x="${left+i*leftStep+1}" y="10" width="${count*leftStep-2}" height="200" rx="8" fill="${weekTints[week%weekTints.length]}" stroke="#cbd6eb"/>`;
+  }).join('') : '';
   const axis = rows.map((row, i) => (showDailyValues || i % Math.ceil(rows.length / 6) === 0 || i === rows.length - 1)
-    ? `<text x="${x(i)}" y="199" text-anchor="middle">${safe(row.date.slice(5))}</text>` : '').join('');
+    ? `<text x="${x(i)}" y="${showDailyValues ? 190 : 199}" text-anchor="middle">${safe(row.date.slice(5))}</text>` +
+      (showDailyValues ? `<text x="${x(i)}" y="205" text-anchor="middle">${dayNames[weekdayFor(days[i])]}</text>` : '') : '').join('');
   const marks = series.map(([, color, value], seriesIndex) => {
     const points = rows.map((row, i) => Number.isFinite(value(row)) ? [x(i), y(value(row)), row.date, value(row)] : null);
     const path = points.reduce((state, point) => point
@@ -182,8 +205,8 @@ function chart(title, rows, series, type = 'line', showDailyValues = false) {
     }).join('');
   }).join('');
   const legend = series.map(([name,color]) => `<span><i style="background:${color}"></i>${safe(name)}</span>`).join('');
-  const plot = `<svg class="chart" ${showDailyValues ? `style="min-width:${w}px;max-width:${w}px"` : ''} viewBox="0 0 ${w} ${h}" role="img" aria-label="${safe(title)}">${grid}${marks}${axis}</svg>`;
-  return `<section class="card" style="min-width:0"><h2>${safe(title)}</h2>${showDailyValues ? `<div style="overflow-x:auto" tabindex="0" role="region" aria-label="${safe(title)}，可横向滚动">${plot}</div>` : `<div class="legend">${legend}</div>${plot}`}</section>`;
+  const plot = `<svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${safe(title)}">${bands}${grid}${marks}${axis}</svg>`;
+  return `<section class="card${showDailyValues ? ' trend-card' : ''}"><h2>${safe(title)}</h2>${showDailyValues ? plot : `<div class="legend">${legend}</div>${plot}`}</section>`;
 }
 
 function bars(title, entries) {
@@ -222,20 +245,59 @@ function serverBreakdown(row) {
     })) : '<p class="note">所选时段暂无服务端请求</p>') + '</section>';
 }
 
-function overview() {
-  const { totals:t, trend, visitors:v } = data;
-  const dailyTrend = [
+function paintTrends() {
+  const slider = $('#trend-slider');
+  if (!slider || !trendRows.length) return;
+  const count = Math.min(trendRows.length, matchMedia('(max-width: 560px)').matches ? 5 : 7);
+  const lastStart = trendRows.length-count;
+  trendOffset = Math.min(lastStart, Math.max(0,trendOffset));
+  const start = lastStart-trendOffset;
+  const rows = trendRows.slice(start,start+count);
+  slider.max = String(lastStart);
+  slider.value = String(start);
+  slider.setAttribute('aria-valuetext',rows[0].date+' 至 '+rows.at(-1).date);
+  $('#trend-range').textContent = rows[0].date+' 至 '+rows.at(-1).date;
+  $('#trend-plots').innerHTML = [
     series('注册人数','registered'),
     series('活跃玩家','activePlayers',1),
     series('成功发车','published',2),
     series('上车次数','joins',3),
     series('AI API 调用','ai',4)
-  ].map(item=>chart(item[0],trend,[item],'line',true)).join('');
+  ].map(item=>chart(item[0],rows,[item],'line',true)).join('');
+}
+
+async function loadTrends() {
+  const ticket = ++trendRequest;
+  content.innerHTML = '<section class="card" role="status">正在读取近两个月的趋势…</section>';
+  const now = Date.now();
+  const day = offset=>date.format(now-offset*dayMs);
+  const ranges = [{from:day(59),to:day(30)},{from:day(29),to:day(0)}];
+  try {
+    const parts = await Promise.all(ranges.map(range=>request('dashboard',range)));
+    if (ticket !== trendRequest || tab !== 'trends') return;
+    const rows = parts.flatMap(part=>part.trend);
+    if (rows.length !== 60 || rows.some((row,i)=>row.date !== day(59-i))) {
+      throw new Error('趋势日期不完整，请点击立即刷新重试。');
+    }
+    trendRows = rows;
+    content.innerHTML = `<section class="card trend-controls">
+      <div class="trend-heading"><label for="trend-slider">近两个月趋势</label><output id="trend-range" for="trend-slider"></output></div>
+      <input id="trend-slider" type="range" min="0" step="1" aria-label="选择五张图共同显示的日期">
+      <div class="trend-ends"><span>${day(59)} · 最早</span><span>${day(0)} · 最新</span></div>
+    </section><div id="trend-plots" class="trend-plots"></div>`;
+    paintTrends();
+  } catch (error) {
+    if (ticket === trendRequest && tab === 'trends') content.innerHTML = `<section class="card" role="status">${safe(error.message)}</section>`;
+  }
+}
+
+function overview() {
+  const { totals:t, trend, visitors:v } = data;
   return cards([['注册人数',format(t.registered)],['活跃玩家',format(t.activePlayers),'有访问或操作记录的去重成员'],['估算访问',metric(t,'estimatedVisits'),'服务端 · 30 分钟分段'],
     ['实际打开',metric(t,'opens'), '含访客及返回前台 ' + metric(t,'returns')],['服务端请求',metric(t,'serverRequests'),'失败 ' + metric(t,'serverFailed')],
     ['未注册访客',activity(v.unique),'打开 ' + activity(v.opens) + ' · 随后注册 ' + activity(v.converted)],['功能点击',metric(t,'clicks'),'客户端上报'],
     ['成功发车',format(t.published)],['上车次数',format(t.joins),'替补 ' + format(t.substitutes)],['AI 调用',format(t.ai)]]) +
-    dailyTrend + visitNote + '<div class="charts">' + visitChart(trend) +
+    visitNote + '<div class="charts">' + visitChart(trend) +
     chart('每天发车与上车', trend,[series('发车','published'),series('上车','joins',2)],'bar') + '</div>' +
     bars('常用页面与功能',Object.entries(t.features));
 }
@@ -384,7 +446,7 @@ function qualityView() {
 }
 
 function render() {
-  if (!data || product.valid(tab)) return;
+  if (!data || product.valid(tab) || tab === 'trends') return;
   const cursor = document.activeElement?.id === 'player-search' ? document.activeElement.selectionStart : null;
   const scrollLeft = content.querySelector('.table-wrap')?.scrollLeft;
   content.innerHTML = ({overview, players:()=>playerId?playerDetail():playerTable(), ai, service, quality:qualityView})[tab]();
@@ -419,7 +481,8 @@ $('#login').addEventListener('submit', async event => {
 });
 $('#logout').addEventListener('click',()=>logout());
 $('#refresh').addEventListener('click',()=>{
-  if (product.valid(tab)) product.show(tab);
+  if (tab === 'trends') loadTrends();
+  else if (product.valid(tab)) product.show(tab);
   else refresh(true);
   if (tab !== 'best-case') product.refreshBadge();
 });
@@ -463,14 +526,23 @@ content.addEventListener('click',event=>{
     refresh(true);
   } else if (action.dataset.thread) loadThread(action.dataset.thread);
 });
-content.addEventListener('input',event=>{if(event.target.id==='player-search'){search=event.target.value;render();}});
+content.addEventListener('input',event=>{
+  if (event.target.id === 'trend-slider') {
+    trendOffset = Number(event.target.max)-Number(event.target.value);
+    paintTrends();
+  } else if (event.target.id === 'player-search') {
+    search = event.target.value;
+    render();
+  }
+});
 content.addEventListener('change',event=>{if(event.target.id==='player-sort')selectSort(event.target.value);});
 function refreshVisible() {
   if (!token || document.hidden) return;
-  if (!product.valid(tab)) refresh();
+  if (tab !== 'trends' && !product.valid(tab)) refresh();
   product.refreshBadge();
 }
 document.addEventListener('visibilitychange',refreshVisible);
+matchMedia('(max-width: 560px)').addEventListener('change',()=>{if(tab==='trends') paintTrends();});
 setInterval(refreshVisible,30000);
 setDays(7);
 if (location.protocol === 'file:') {
