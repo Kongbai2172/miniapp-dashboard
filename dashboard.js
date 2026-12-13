@@ -32,6 +32,9 @@ let tab = 'overview';
 let playerId = '';
 let data = null;
 let dataScope = '';
+const recent = new Map();
+const pendingReads = new Map();
+let expiresAt=0;
 let loading = false;
 let revision = 0;
 let search = '';
@@ -50,9 +53,9 @@ const product = createProductDashboard({request, content, badge:$('#review-count
 function selectTab(next) {
   const previousScope = queryScope();
   tab = next;
-  const leavingDetail=['overview','analysis'].includes(next) && !!playerId;
+  const leavingDetail=next!=='players' && !!playerId;
   if (leavingDetail) {
-    playerId='';
+    playerId=''; thread=null;
     dataScope='';
     data=null;
   }
@@ -60,6 +63,7 @@ function selectTab(next) {
   filters.hidden = $('#coverage').hidden = isProduct || next === 'trends';
   $('#tabs').querySelectorAll('button').forEach(button =>
     button.setAttribute('aria-pressed', String(button.dataset.tab === next)));
+  if (leavingDetail) { revision++; loading=false; }
   if (isProduct) {
     product.show(next);
     return;
@@ -69,14 +73,14 @@ function selectTab(next) {
     loadTrends();
     return;
   }
-  if (leavingDetail || previousScope !== queryScope() || (dataScope && dataScope !== queryScope())) {
-    if (dataScope !== queryScope()) content.replaceChildren();
-    refresh(true);
+  if (leavingDetail || (!data && !loading) || previousScope !== queryScope() || (dataScope && dataScope !== queryScope())) {
+    if (dataScope !== queryScope() || leavingDetail) content.replaceChildren();
+    refresh(true,true);
     return;
   }
   if (['overview','analysis'].includes(tab) && data && !weeklyData) loadWeekly();
   render();
-  if (tab === 'quality') loadQuality();
+  if (tab === 'quality' && !quality) loadQuality();
 }
 
 async function request(action, payload) {
@@ -95,6 +99,7 @@ async function request(action, payload) {
 
 function logout(message = '') {
   revision++;
+  recent.clear(); pendingReads.clear(); expiresAt=0;
   token = '';
   weeklyTicket++; weeklyData=null;
   data = quality = thread = null;
@@ -158,7 +163,29 @@ function dateSelection({from,to,dates}) {
   return from === to ? from : from + ' 至 ' + to;
 }
 
-async function refresh(force = false) {
+async function readStats(scope,payload,reuse) {
+  if (payload.playerId) return request(scope,payload);
+  const key=JSON.stringify([scope,payload]);
+  const full=scope==='playerSummary' && recent.get(JSON.stringify(['dashboard',{...payload,journey:true}]));
+  const own=recent.get(key);
+  const hit=full && (!own || full.until>own.until) ? full : own;
+  if (reuse && hit && Date.now()<hit.until && Date.now()<expiresAt) return hit.data;
+  if (pendingReads.has(key)) return pendingReads.get(key);
+  const pending=request(scope,payload);
+  pendingReads.set(key,pending);
+  try {
+    const value=await pending;
+    if (pendingReads.get(key)===pending) {
+      recent.delete(key);
+      recent.set(key,{data:value,until:Date.now()+20000});
+      if (recent.size>6) recent.delete(recent.keys().next().value);
+    }
+    return value;
+  } finally {
+    if (pendingReads.get(key)===pending) pendingReads.delete(key);
+  }
+}
+async function refresh(force = false,reuse=false) {
   if (!token || (loading && !force)) return;
   const ticket = ++revision;
   loading = true;
@@ -172,7 +199,7 @@ async function refresh(force = false) {
       ? ' · 下方仍显示 ' + displayed : '') + '…');
   }
   try {
-    const response = await request(scope, payload);
+    const response = await readStats(scope,payload,reuse);
     if (ticket !== revision) return;
     if (payload.dates && response.trend.map(row=>row.date).join() !== payload.dates.join()) {
       throw new Error('服务器未按所选日期返回数据，请稍后重试。');
@@ -191,7 +218,7 @@ async function refresh(force = false) {
     if (tab === 'quality') loadQuality();
     if (tab !== 'trends') render();
   } catch (error) {
-    if (ticket === revision) showMessage(error.message + (displayed && content.firstElementChild ? ' 下方仍显示 ' + displayed + '。' : ''));
+    if (ticket === revision && token) showMessage(error.message + (displayed && content.firstElementChild ? ' 下方仍显示 ' + displayed + '。' : ''));
   } finally {
     if (ticket === revision) loading = false;
   }
@@ -263,8 +290,7 @@ function series(label, key, index = 0) {
 }
 
 function measured(row, field) {
-  if (field === 'opens' || field === 'returns') return row.opens ? row[field] : null;
-  if (field === 'clicks' || field === 'pages') return row.clientEvents ? row[field] : null;
+  if (['opens','returns','clicks','pages'].includes(field)) return row.clientEvents ? row[field] : null;
   return data.serverSince && date.format(new Date(data.serverSince)) <= (row.date || data.to) ? row[field] : null;
 }
 
@@ -297,11 +323,11 @@ function paintTrends() {
   $('#trend-range').textContent = rows[0].date+' 至 '+rows.at(-1).date;
   $('#trend-plots').innerHTML = [
     series('注册人数','registered'),
-    series('活跃玩家','activePlayers',1),
+    ['活跃玩家',palette[1],row=>row.activePlayers || (row.clientEvents || row.serverRequests ? 0 : null)],
     series('成功发车','published',2),
     series('上车次数','joins',3),
     series('AI API 调用','ai',4),
-    series('实际打开','opens',5)
+    ['实际打开',palette[5],row=>row.clientEvents?row.opens:null]
   ].map(item=>chart(item[0],rows,[item],'line',true)).join('');
 }
 
@@ -360,11 +386,27 @@ function weeklyPanel() {
     (w.complete<weeks?'<p class="note">第 '+(w.complete+1)+' 至 '+weeks+' 周待观察</p>':'')+
     '<p class="note">注册当天起每 7 个自然日一周，限注册后记录。人均天数含未回访玩家。上车和发车均不含预约。</p>';
 }
+function reachPanel(j) {
+  const a=j.audit, p=a?.reach;
+  if (!p) return '<p class="note">暂无分段统计，请刷新后查看。</p>';
+  return '<h3>全部入口 · 独立人数</h3><p class="note">各项按注册玩家独立去重，包含旧版。详情含已满、已加入等车次。各项没有先后关系，不能相除计算转化率。</p>'+
+    cards([['打开小程序',a.registeredEvents?format(p.open):'—'],['到达首页',a.registeredEvents?format(p.home):'—'],['查看详情',a.registeredEvents?format(p.detail):'—'],['成功上车',format(j.joined),'不含预约和车头'],['进入发车编辑页',a.registeredEvents?format(p.edit):'—','含编辑已有车次'],['成功发车',format(j.hosts),'不含预约'],['进入助手',a.registeredEvents?format(p.agent):'—']])+
+    '<p class="note">带访问编号的事件 '+format(a.withSession)+' / '+format(a.events)+' 条 · 带操作编号的上车日志 '+format(a.joinWithId)+' / '+format(a.joinLogs)+' 条</p>';
+}
+function auditPanel(j) {
+  const a=j?.audit;
+  if (!a) return '';
+  const steps={supply:'列表供给',card:'选择车辆',detail:'详情状态',attempt:'尝试上车',game:'选择游戏',time:'选择时间',publish:'提交发车',invalid:'校验未通过',published:'发车返回成功',publishFailed:'发车失败',ask:'助手提问',reply:'助手回复',preview:'生成预览',confirm:'确认操作',confirmed:'确认返回',aiFailed:'助手异常',voice:'录音',transcribed:'语音转写',voiceFailed:'录音失败',visibleEnd:'页面结束'};
+  return '<h3>采集检查 · 全部入口</h3><p class="note">含访客及新版过程事件。未收到记录可能是没有发生，也可能是未上报。基础事件数不含下方过程事件。</p>'+
+    cards([['含访问编号',format(a.withSession),'共 '+format(a.events)+' 条事件'],['含版本号',format(a.versioned),'共 '+format(a.events)+' 条事件'],['含操作编号',format(a.joinWithId),'共 '+format(a.joinLogs)+' 条上车成功日志']])+
+    table(['过程事件','收到条数'],Object.entries(steps).map(([k,label])=>'<tr><td>'+label+'</td><td>'+ (a.steps[k]?format(a.steps[k]):'未收到')+'</td></tr>'))+
+    '<p class="note">详情或上车缺车次编号 '+format(a.missingRide)+' 条 · 上车请求缺操作编号 '+format(a.missingOperation)+' 条</p>';
+}
 function funnelPanel(j,mode='all') {
   const f=j.groups[entry], base=f.counts[0], loss=f.stops[drop];
-  const head='<div class="j-title"><h2>'+(mode==='path'?'未转化玩家路径':'上车转化')+'</h2><strong>'+(mode==='path'?'':'总转化 ')+ (mode==='path'?loss.count+' 人':pct(f.counts[2],base))+'</strong></div>'+
+  const head='<div class="j-title"><h2>'+(mode==='path'?'未转化玩家路径':'上车转化')+'</h2><strong>'+(mode==='path'?'':'总转化 ')+ (!base?'—':mode==='path'?loss.count+' 人':pct(f.counts[2],base))+'</strong></div>'+
     choices('entry',{all:'全部',home:'首页',share:'分享',agent:'助手详情',other:'其他'},entry);
-  if (!j.tracked) return head+'<p class="j-empty">暂无新版访问记录，历史点击无法匹配车次。</p>';
+  if (!base) return head+'<p class="note">'+(!j.tracked?'未采到可关联的注册玩家访问记录。':'此入口暂无可加入车次的详情样本。')+'无法计算转化和流失。</p>'+reachPanel(j);
   const bars=f.counts.map((value,i)=>'<div class="j-step"><span>'+['查看可上车详情','点击我要上车','上车成功'][i]+'</span>'+
     '<div><i style="width:'+(base?value*100/base:0)+'%"></i></div><b>'+value+' 人</b><span>'+(i?pct(value,f.counts[i-1]):'起点')+'</span></div>').join('');
   const paths=loss.paths.map(([path,count,samples])=>{
@@ -375,7 +417,7 @@ function funnelPanel(j,mode='all') {
     const title=safe(path)+' <b>'+count+' 人</b>';
     return '<li>'+(traces?'<details><summary>'+title+'</summary><small>附近操作 · 最多 3 个样本</small>'+traces+'</details>':title)+'</li>';
   }).join('');
-  if (mode==='steps') return head+bars+'<p class="note">条长表示相对起点的比例，右侧百分比相对上一步。排除自己的车、已加入、满员、结束和预约车。</p><button data-module="4">查看未转化玩家的后续路径 →</button>';
+  if (mode==='steps') return head+bars+reachPanel(j)+'<p class="note">条长表示相对起点的比例，右侧百分比相对上一步。排除自己的车、已加入、满员、结束和预约车。</p><button data-module="4">查看未转化玩家的后续路径 →</button>';
   return head+(mode==='path'?'':bars)+'<p class="note">仅统计新版访问，同人同车同次访问按序匹配，按人去重。排除本人、已加入、满员、结束和预约车。</p>'+
     choices('drop',{0:'查看未点击 · '+f.stops[0].count+' 人',1:'点击未成功 · '+f.stops[1].count+' 人'},drop)+
     '<h3>后续路径 · 前三条</h3>'+(paths?'<ol>'+paths+'</ol>':'<p class="note">此步骤没有待排查的玩家。</p>')+
@@ -412,7 +454,7 @@ function moduleData(i) {
       ['分析与决策','比较差异，寻找证据','核对未上车的原因']
     ].map(([name,meaning,example],n)=>'<div><small>0'+(n+1)+'</small><b>'+name+'</b>'+meaning+'<em>'+example+'</em></div>').join('')+'</div>'+
       '<p class="note">下方统计按所选日期汇总，切换日期可对照变化。</p>'+
-      cards([['客户端事件',activity(t.clientEvents),'原有打开、页面、点击、业务回报'],['服务端请求',metric(t,'serverRequests'),'含自动请求'],['新版覆盖人数',j?.tracked?format(j.tracked):'—','有会话标识的注册玩家']])+
+      cards([['基础事件',activity(t.clientEvents),'原有打开、页面、点击、业务回报'],['服务端请求',metric(t,'serverRequests'),'含自动请求'],['新版覆盖人数',j?.audit?.events || j?.tracked?format(j.tracked):'—','有会话标识的注册玩家']])+auditPanel(j)+
       '<div class="map-gloss"><p><b>事件 Event</b>　发生了什么，如查看详情。</p><p><b>维度 Dimension</b>　按什么分类，如日期、入口、车次。</p><p><b>指标 Metric</b>　怎么量化，如去重查看人数。</p><p><b>口径 Definition</b>　算谁、算多久、排除谁，如只看能上车的注册玩家。</p></div>';
     case 1: return cards([['新增注册',format(t.registered),'首次建档，缺失时用入群时间'],[trend.length===1?'当日活跃 DAU':'区间去重活跃',format(t.activePlayers),'按玩家去重'],['日均 DAU',average,gaps?'存在无记录日，无法核准均值':'排除采集首日和今天 · '+clean.length+' 天'],['未注册访客',activity(v.unique),'按打开时的注册状态']])+
       '<p class="note">活跃包含注册后的打开、点击、有效业务操作、非轮询请求及助手提问。仅展示页面不单独算活跃。</p>'+
@@ -465,7 +507,7 @@ function overview() {
   if (!j) return basicOverview();
   const f=j.formation;
   const [before,after]=j.groups.all.stops;
-  const focus=!j.tracked?'新版上线后开始记录完整上车路径。':
+  const focus=!j.groups.all.counts[0]?'当前缺少可关联的上车样本，请查看「分析体系 → 埋点与明细」。':
     before.count+after.count===0?'暂无未完成的上车路径。':
     before.count>=after.count?'优先看详情后未点击的 '+before.count+' 人，检查是否转去查看其他车次。':
     '优先看点击后未确认成功的 '+after.count+' 人，核查满员和接口失败记录。';
@@ -503,6 +545,7 @@ function ai() {
     chart('每日 Token',trend,[series('输入','input'), series('输出','output',1)]) +
     chart('每日费用估算（元）',trend,[['下限',palette[0],row=>money(row)==='—'?null:row.costLow],
       ['上限',palette[1],row=>money(row)==='—'?null:row.costHigh]]) + '</div>' +
+    '<p class="note">调用含对话、质检和语音识别。未归属调用已计入总数，不计入玩家排行。费用为估算，以服务商账单为准。</p>'+
     bars('按用途看调用',Object.entries(t.aiPurposes)) +
     bars('玩家 AI 调用排行',data.players.filter(row=>row.ai).map(row=>[row.nickname,row.ai]));
 }
@@ -655,11 +698,11 @@ $('#login').addEventListener('submit', async event => {
   try {
     const session = await request('login',{account:form.elements.account.value.trim(),password:form.elements.password.value});
     token = session.token;
+    expiresAt=Number(session.expires) || Date.now()+20000;
     gate.hidden = true;
     app.hidden = false;
     selectTab('overview');
     product.refreshBadge();
-    await refresh(true);
   } catch (error) {
     $('#gate-status').textContent = error.message;
   } finally {
@@ -693,7 +736,7 @@ filters.addEventListener('click',event=>{
     syncWeek();
   } else if (button.dataset.days) setDays(Number(button.dataset.days));
   else return;
-  refresh(true);
+  refresh(true,true);
 });
 content.addEventListener('click',event=>{
   const action = event.target.closest('button');
@@ -721,12 +764,13 @@ content.addEventListener('click',event=>{
   } else if (action.dataset.player) {
     playerId = action.dataset.player;
     thread = null;
+    content.replaceChildren();
     refresh(true);
   } else if ('back' in action.dataset) {
     playerId = '';
     thread = null;
-    render();
-    refresh(true);
+    content.replaceChildren();
+    refresh(true,true);
   } else if (action.dataset.thread) loadThread(action.dataset.thread);
 });
 content.addEventListener('toggle',event=>{
@@ -746,7 +790,8 @@ content.addEventListener('input',event=>{
 content.addEventListener('change',event=>{if(event.target.id==='player-sort')selectSort(event.target.value);});
 function refreshVisible() {
   if (!token || document.hidden) return;
-  if (tab !== 'trends' && !product.valid(tab) && !(tab==='analysis' && content.querySelector('details[open]'))) refresh();
+  if (expiresAt && Date.now()>=expiresAt) return logout('登录已过期，请重新登录。');
+  if (tab !== 'trends' && !product.valid(tab) && !content.querySelector('details[open]') && !thread && !filters.contains(document.activeElement)) refresh();
   product.refreshBadge();
 }
 document.addEventListener('visibilitychange',refreshVisible);
